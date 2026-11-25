@@ -1,6 +1,7 @@
 
 param location string = 'uksouth'
 param cosmosAccountName string = 'cosmo-spotify'
+param developerPrincipalId string
 
 resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2026-03-15' = {
   name: cosmosAccountName
@@ -25,6 +26,7 @@ resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2026-03-15' = {
     enableMultipleWriteLocations: false
     enableAutomaticFailover: true
     minimalTlsVersion: 'Tls12'
+    disableLocalAuth: true
     consistencyPolicy: {
       defaultConsistencyLevel: 'Session'
     }
@@ -97,5 +99,15 @@ resource apiCosmosAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignmen
     roleDefinitionId: dataContributor.id            // which role
     principalId: apiIdentity.properties.principalId // who gets it
     scope: cosmos.id                                // where: the whole account
+  }
+}
+
+resource developerCosmosAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignments@2026-03-15' = {
+  parent: cosmos
+  name: guid(cosmos.id, developerPrincipalId, dataContributor.id)
+  properties: {
+    roleDefinitionId: dataContributor.id
+    principalId: developerPrincipalId
+    scope: cosmos.id
   }
 }
