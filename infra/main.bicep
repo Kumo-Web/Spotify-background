@@ -1,4 +1,3 @@
-
 param location string = 'uksouth'
 param cosmosAccountName string = 'cosmo-spotify'
 param developerPrincipalId string
@@ -7,7 +6,6 @@ resource cosmos 'Microsoft.DocumentDB/databaseAccounts@2026-03-15' = {
   name: cosmosAccountName
   location: location
 
-  
   kind: 'GlobalDocumentDB'
 
   properties: {
@@ -96,9 +94,9 @@ resource apiCosmosAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAssignmen
   parent: cosmos
   name: guid(cosmos.id, apiIdentity.id, dataContributor.id)
   properties: {
-    roleDefinitionId: dataContributor.id            // which role
+    roleDefinitionId: dataContributor.id // which role
     principalId: apiIdentity.properties.principalId // who gets it
-    scope: cosmos.id                                // where: the whole account
+    scope: cosmos.id // where: the whole account
   }
 }
 
@@ -111,3 +109,51 @@ resource developerCosmosAccess 'Microsoft.DocumentDB/databaseAccounts/sqlRoleAss
     scope: cosmos.id
   }
 }
+
+// ------------------------------------------------------------------------------------------------------------------------
+//  Container Registry
+// ------------------------------------------------------------------------------------------------------------------------
+
+var suffix = uniqueString(resourceGroup().id)
+
+var acrPullRoleId = '7f951dda-4ed3-4680-a7ca-43fe172d538d' //Acr role ID global to Azure
+
+resource registry 'Microsoft.ContainerRegistry/registries@2026-09-01-preview' = {
+  name: 'acrspotify${suffix}'
+  location: location
+  sku: {
+    name: 'Basic'
+  }
+  properties: {
+    adminUserEnabled: false //we are pulling with Identity instead of usign passwords
+    roleAssignmentMode: 'LegacyRegistryPermissions'
+  }
+}
+
+resource webIdentity 'Microsoft.ManagedIdentity/userAssignedIdentities@2025-05-31-preview' = {
+  name: 'id-spotify-web'
+  location: location
+}
+
+resource apiAcrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: registry
+  name: guid(registry.id, apiIdentity.id, acrPullRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
+    principalId: apiIdentity.properties.principalId
+    principalType: 'ServicePrincipal' //to avoid "principal not found" error right after an identity is created
+  }
+}
+
+resource webAcrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope:registry
+  name:guid(registry.id,webIdentity.id,acrPullRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions',acrPullRoleId)
+    principalId: webIdentity.properties.principalId
+    principalType:'ServicePrincipal'
+  }
+}
+
+output registryName string = registry.name
+output registryLoginServer string = registry.properties.loginServer
