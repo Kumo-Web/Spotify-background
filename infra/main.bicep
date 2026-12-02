@@ -146,14 +146,52 @@ resource apiAcrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
 }
 
 resource webAcrPull 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
-  scope:registry
-  name:guid(registry.id,webIdentity.id,acrPullRoleId)
+  scope: registry
+  name: guid(registry.id, webIdentity.id, acrPullRoleId)
   properties: {
-    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions',acrPullRoleId)
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', acrPullRoleId)
     principalId: webIdentity.properties.principalId
-    principalType:'ServicePrincipal'
+    principalType: 'ServicePrincipal'
   }
 }
 
 output registryName string = registry.name
 output registryLoginServer string = registry.properties.loginServer
+
+// ------------------------------------------------------------------------------------------------------------------------
+//  Logs adn app running
+// ------------------------------------------------------------------------------------------------------------------------
+
+resource logs 'Microsoft.OperationalInsights/workspaces@2026-03-01' = {
+  name: 'log-spotify'
+  location: location
+  properties: {
+    sku: {
+      name: 'PerGB2018'
+    }
+    retentionInDays: 30
+    workspaceCapping: {
+      dailyQuotaGb: json('0.15')
+    }
+  }
+}
+
+resource containerEnv 'Microsoft.App/managedEnvironments@2026-07-01' = {
+  name: 'cae-spotify'
+  location: location
+  properties: {
+    appLogsConfiguration: {
+      destination: 'log-analytics'
+      logAnalyticsConfiguration: {
+        customerId: logs.properties.customerId
+        sharedKey: logs.listKeys().primarySharedKey
+      }
+    }
+    workloadProfiles: [
+      {
+        name: 'Consumption'
+        workloadProfileType: 'Consumption'
+      }
+    ]
+  }
+}
