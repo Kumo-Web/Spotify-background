@@ -159,7 +159,7 @@ output registryName string = registry.name
 output registryLoginServer string = registry.properties.loginServer
 
 // ------------------------------------------------------------------------------------------------------------------------
-//  Logs adn app running
+//  Logs and app running
 // ------------------------------------------------------------------------------------------------------------------------
 
 resource logs 'Microsoft.OperationalInsights/workspaces@2026-03-01' = {
@@ -194,4 +194,164 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2026-07-01' = {
       }
     ]
   }
+}
+
+// ------------------------------------------------------------------------------------------------------------------------
+//  API 
+// ------------------------------------------------------------------------------------------------------------------------
+
+param spotifyClientId string
+
+@secure()
+param spotifyClientSecret string
+
+param apiImageTag string
+
+var webOrigin = 'https://spotify-web.${containerEnv.properties.defaultDomain}'
+var redirectUrl = '${webOrigin}/api/auth/callback'
+
+resource api 'Microsoft.App/containerApps@2026-07-01' = {
+  name: 'spotify-api'
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${apiIdentity.id}': {}
+    }
+  }
+  properties: {
+    environmentId: containerEnv.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      ingress: {
+         // Internal: only apps inside cae-spotify can reach it. The internet can't.
+        external: false
+        targetPort: 8080
+        // The web app calls http://spotify-api. That short name only works over plain HTTP:
+        // without this the ingress answers with a redirect to HTTPS, and the web app's proxy
+        // would pass that redirect to the browser. The traffic never leaves the environment.
+        allowInsecure: true
+      }
+      registries: [
+        {
+          server: registry.properties.loginServer
+          identity: apiIdentity.id
+        }
+      ]
+      secrets: [
+        {
+          name: 'spotify-client-secret'
+          value: spotifyClientSecret
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'api'
+          image: '${registry.properties.loginServer}/spotify-api:${apiImageTag}'
+          resources: {
+            cpu: json('0.25') // a quarter of a CPU
+            memory: '0.5Gi'
+          }
+          // Each config key becomes an environment variable, with ':' written as '__'.
+          env: [
+            { name: 'AZURE_CLIENT_ID', value: apiIdentity.properties.clientId } // which identity DefaultAzureCredential uses
+            { name: 'SpotifySettings__ClientId', value: spotifyClientId }
+            { name: 'SpotifySettings__ClientSecret', secretRef: 'spotify-client-secret' } // secretRef, not value
+            { name: 'SpotifySettings__RedirectUrl', value: redirectUrl }
+            { name: 'Cosmos__Endpoint', value: cosmos.properties.documentEndpoint }
+            { name: 'Frontend__BaseUrl', value: webOrigin }
+            { name: 'Frontend__AllowedOrigins__0', value: webOrigin }
+          ]
+          probes: [
+            {
+              // The API checks Cosmos before it starts listening, so allow up to a minute
+              // (10 tries, 6 seconds apart) before Azure declares the start failed.
+              type: 'Startup'
+              httpGet: {
+                path: '/health'
+                port: 8080
+              }
+              periodSeconds: 6
+              failureThreshold: 10
+            }
+            {
+              // Once started: restart the container if /health stops answering.
+              type: 'Liveness'
+              httpGet: {
+                path: '/health'
+                port: 8080
+              }
+              periodSeconds: 30
+            }
+          ]
+        }
+      ]
+      scale: {
+        minReplicas: 0 // scale to zero when idle: free, but the first request waits for a cold start
+        maxReplicas: 1 // one copy: until stage 6 the key ring lives inside the container
+      }
+    }
+  }
+  // Bicep can't see that the app needs these permissions before it starts, so say so.
+  dependsOn: [
+    apiAcrPull
+    apiCosmosAccess
+  ]
+}
+
+output webUrl string = webOrigin
+output spotifyRedirectUri string = redirectUrl
+
+// ---------------------------------------------------------------------------------------------
+// Web app
+// ---------------------------------------------------------------------------------------------
+
+param webImageTag string
+
+resource web 'Microsoft.App/containerApps@2024-03-01' = {
+  name: 'spotify-web' // must match the name used in webOrigin
+  location: location
+  identity: {
+    type: 'UserAssigned'
+    userAssignedIdentities: {
+      '${webIdentity.id}': {} // its own identity, which can only pull images
+    }
+  }
+  properties: {
+    environmentId: containerEnv.id
+    workloadProfileName: 'Consumption'
+    configuration: {
+      ingress: {
+        external: true // the only public way in
+        targetPort: 3000 // the port Next.js listens on
+      }
+      registries: [
+        {
+          server: registry.properties.loginServer
+          identity: webIdentity.id
+        }
+      ]
+    }
+    template: {
+      containers: [
+        {
+          name: 'web'
+          image: '${registry.properties.loginServer}/spotify-web:${webImageTag}'
+          resources: {
+            cpu: json('0.25')
+            memory: '0.5Gi'
+          }
+        }
+      ]
+      scale: {
+        minReplicas: 0
+        maxReplicas: 1
+      }
+    }
+  }
+  dependsOn: [
+    webAcrPull
+  ]
 }
