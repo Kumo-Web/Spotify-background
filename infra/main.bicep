@@ -202,9 +202,6 @@ resource containerEnv 'Microsoft.App/managedEnvironments@2026-07-01' = {
 
 param spotifyClientId string
 
-@secure()
-param spotifyClientSecret string
-
 param apiImageTag string
 
 var webOrigin = 'https://spotify-web.${containerEnv.properties.defaultDomain}'
@@ -224,7 +221,7 @@ resource api 'Microsoft.App/containerApps@2026-07-01' = {
     workloadProfileName: 'Consumption'
     configuration: {
       ingress: {
-         // Internal: only apps inside cae-spotify can reach it. The internet can't.
+        // Internal: only apps inside cae-spotify can reach it. The internet can't.
         external: false
         targetPort: 8080
         // The web app calls http://spotify-api. That short name only works over plain HTTP:
@@ -240,8 +237,11 @@ resource api 'Microsoft.App/containerApps@2026-07-01' = {
       ]
       secrets: [
         {
+          // A reference, not a value: Container Apps fetches it from Key Vault using the
+          // identity. Without a version in the URL it picks up a new value within 30 minutes.
           name: 'spotify-client-secret'
-          value: spotifyClientSecret
+          keyVaultUrl: '${vault.properties.vaultUri}secrets/spotify-client-secret'
+          identity: apiIdentity.id
         }
       ]
     }
@@ -263,6 +263,11 @@ resource api 'Microsoft.App/containerApps@2026-07-01' = {
             { name: 'Cosmos__Endpoint', value: cosmos.properties.documentEndpoint }
             { name: 'Frontend__BaseUrl', value: webOrigin }
             { name: 'Frontend__AllowedOrigins__0', value: webOrigin }
+            {
+              name: 'DataProtection__KeyRingBlobUri'
+              value: '${storage.properties.primaryEndpoints.blob}${keyRingContainer.name}/keys.xml'
+            } // where the key ring lives
+            { name: 'DataProtection__KeyVaultKeyId', value: keyRingKey.properties.keyUri } // the key that wraps it (no version: always the latest)
           ]
           probes: [
             {
@@ -298,6 +303,9 @@ resource api 'Microsoft.App/containerApps@2026-07-01' = {
   dependsOn: [
     apiAcrPull
     apiCosmosAccess
+    apiBlobAccess
+    apiKeyCrypto
+    apiSecretsRead
   ]
 }
 
@@ -347,7 +355,7 @@ resource web 'Microsoft.App/containerApps@2024-03-01' = {
       ]
       scale: {
         minReplicas: 0
-        maxReplicas: 1
+        maxReplicas: 2
       }
     }
   }
@@ -355,3 +363,134 @@ resource web 'Microsoft.App/containerApps@2024-03-01' = {
     webAcrPull
   ]
 }
+
+// ---------------------------------------------------------------------------------------------
+// Storage for the Data Protection key ring
+// ---------------------------------------------------------------------------------------------
+
+resource storage 'Microsoft.Storage/storageAccounts@2023-05-01' = {
+  name: 'stspotify${suffix}' // lowercase letters and digits only, max 24, unique across Azure
+  location: location
+  kind: 'StorageV2'
+  sku: {
+    name: 'Standard_LRS' // three copies in one datacentre: the cheapest option
+  }
+  properties: {
+    minimumTlsVersion: 'TLS1_2'
+    allowBlobPublicAccess: false // nothing in here is ever public
+    allowSharedKeyAccess: false // no account keys or SAS tokens: Entra identities only, like Cosmos
+    supportsHttpsTrafficOnly: true
+  }
+}
+
+// Every storage account has exactly one blob service, always called 'default'.
+resource blobService 'Microsoft.Storage/storageAccounts/blobServices@2023-05-01' = {
+  parent: storage
+  name: 'default'
+}
+
+// A blob "container" is a folder of files. Not related to Docker containers.
+resource keyRingContainer 'Microsoft.Storage/storageAccounts/blobServices/containers@2023-05-01' = {
+  parent: blobService
+  name: 'dataprotection'
+}
+
+var blobDataContributorRoleId = 'ba92f5b4-2d11-453d-a403-e96b0029c9fe' // Storage Blob Data Contributor
+var blobDataReaderRoleId = '2a2b9908-6ea1-4ae2-8e65-a410df84e7d1' // Storage Blob Data Reader
+
+// The API reads and writes the key ring. Scoped to this one blob container, not the account.
+resource apiBlobAccess 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: keyRingContainer
+  name: guid(keyRingContainer.id, apiIdentity.id, blobDataContributorRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobDataContributorRoleId)
+    principalId: apiIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// You can read it, so you can check from the CLI that the key ring exists.
+resource developerBlobRead 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: keyRingContainer
+  name: guid(keyRingContainer.id, developerPrincipalId, blobDataReaderRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', blobDataReaderRoleId)
+    principalId: developerPrincipalId
+    principalType: 'User'
+  }
+}
+
+output storageAccountName string = storage.name
+
+// ---------------------------------------------------------------------------------------------
+// Key Vault: wraps the key ring and holds the Spotify secret
+// ---------------------------------------------------------------------------------------------
+
+resource vault 'Microsoft.KeyVault/vaults@2023-07-01' = {
+  name: 'kv-spotify-${take(suffix, 10)}' // 3-24 characters, unique across Azure
+  location: location
+  properties: {
+    tenantId: subscription().tenantId
+    sku: {
+      family: 'A'
+      name: 'standard'
+    }
+    enableRbacAuthorization: true // permissions via role assignments, like everything else here
+    softDeleteRetentionInDays: 7 // a deleted vault can be recovered for 7 days (fixed once created)
+    // Purge protection is deliberately left off while you're learning, so you can tear things
+    // down. It can never be switched off once on. Turn it on when real users depend on the app.
+  }
+}
+
+// The key that encrypts ("wraps") the Data Protection key ring before it is stored in Blob.
+resource keyRingKey 'Microsoft.KeyVault/vaults/keys@2023-07-01' = {
+  parent: vault
+  name: 'dataprotection'
+  properties: {
+    kty: 'RSA'
+    keySize: 2048
+    keyOps: [
+      'wrapKey'
+      'unwrapKey'
+    ]
+  }
+}
+
+var cryptoEncryptionUserRoleId = 'e147488a-f6f5-4113-8e2d-b22465e65bf6' // Key Vault Crypto Service Encryption User
+var secretsUserRoleId = '4633458b-17de-408a-b874-0445c86b69e6' // Key Vault Secrets User
+var secretsOfficerRoleId = 'b86a8fe4-44ce-4948-aee5-eccb2c155cd7' // Key Vault Secrets Officer
+
+// The API may read the key and wrap/unwrap with it. It can't create, delete or export keys.
+resource apiKeyCrypto 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: vault
+  name: guid(vault.id, apiIdentity.id, cryptoEncryptionUserRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', cryptoEncryptionUserRoleId)
+    principalId: apiIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// The API may read secrets (the Spotify client secret).
+resource apiSecretsRead 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: vault
+  name: guid(vault.id, apiIdentity.id, secretsUserRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsUserRoleId)
+    principalId: apiIdentity.properties.principalId
+    principalType: 'ServicePrincipal'
+  }
+}
+
+// You may write secrets. An RBAC vault gives nobody secret access by default, Owner included.
+resource developerSecretsOfficer 'Microsoft.Authorization/roleAssignments@2022-04-01' = {
+  scope: vault
+  name: guid(vault.id, developerPrincipalId, secretsOfficerRoleId)
+  properties: {
+    roleDefinitionId: subscriptionResourceId('Microsoft.Authorization/roleDefinitions', secretsOfficerRoleId)
+    principalId: developerPrincipalId
+    principalType: 'User'
+  }
+}
+
+output keyVaultName string = vault.name
