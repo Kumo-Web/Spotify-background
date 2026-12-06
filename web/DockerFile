@@ -1,0 +1,50 @@
+# Next.js image. The build context is web/, not the repo root:
+#
+#   docker buildx build --platform linux/amd64 --build-arg API_PROXY_TARGET=http://spotify-api -t <image> web
+
+# ---------------------------------------------------------------------------------------------
+# Stage 1: "build". Installs every dependency and runs `next build`.
+# ---------------------------------------------------------------------------------------------
+FROM node:22-alpine AS build
+WORKDIR /app
+
+# The same pnpm version that wrote pnpm-lock.yaml, so --frozen-lockfile behaves as it does locally.
+RUN corepack enable && corepack prepare pnpm@10.33.0 --activate
+
+# Dependency files first, so this layer stays cached until a dependency changes
+# (the same idea as the API's restore step).
+COPY package.json pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+
+COPY . .
+
+# Next.js compiles rewrites INTO the build, so where /api/* goes must be known now, not when
+# the container starts. In Azure it is http://spotify-api.
+ARG API_PROXY_TARGET
+ENV API_PROXY_TARGET=${API_PROXY_TARGET} \
+    NEXT_TELEMETRY_DISABLED=1
+# Fail loudly if the build arg was forgotten: an empty value would silently point /api at the
+# web app itself.
+RUN test -n "$API_PROXY_TARGET" || (echo "API_PROXY_TARGET build arg is required" && exit 1)
+RUN pnpm build
+
+# ---------------------------------------------------------------------------------------------
+# Stage 2: "runtime". Only the standalone output: no pnpm, no source, no dev dependencies.
+# ---------------------------------------------------------------------------------------------
+FROM node:22-alpine AS runtime
+WORKDIR /app
+ENV NODE_ENV=production \
+    NEXT_TELEMETRY_DISABLED=1 \
+    PORT=3000 \
+    HOSTNAME=0.0.0.0
+
+# standalone/ holds server.js and a trimmed node_modules. Static assets and public/ are left
+# out of it by design and must be copied next to it.
+COPY --from=build --chown=node:node /app/.next/standalone ./
+COPY --from=build --chown=node:node /app/.next/static ./.next/static
+COPY --from=build --chown=node:node /app/public ./public
+
+# The node image ships a non-root user called "node".
+USER node
+EXPOSE 3000
+CMD ["node", "server.js"]

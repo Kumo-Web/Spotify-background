@@ -10,7 +10,9 @@
 # Stage 1: "build". The full SDK (~800 MB) can compile code. None of this stage ships; only the
 # compiled output is copied out of it at the end.
 # ---------------------------------------------------------------------------------------------
-FROM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+FROM --platform=$BUILDPLATFORM mcr.microsoft.com/dotnet/sdk:10.0 AS build
+ARG TARGETARCH
+
 WORKDIR /src
 
 # Copy only the files that decide WHICH packages are needed, then restore. Docker caches each
@@ -21,12 +23,12 @@ COPY src/API/WebApi.csproj src/API/
 COPY src/Application/Application.csproj src/Application/
 COPY src/Domain/Domain.csproj src/Domain/
 COPY src/Infrastructure/Infrastructure.csproj src/Infrastructure/
-RUN dotnet restore src/API/WebApi.csproj
+RUN dotnet restore src/API/WebApi.csproj -a $TARGETARCH
 
 # Now the actual source code. This layer is invalidated by any code change, but restore above
 # stays cached.
 COPY src/ src/
-RUN dotnet publish src/API/WebApi.csproj -c Release --no-restore -o /app
+RUN dotnet publish src/API/WebApi.csproj -c Release -a $TARGETARCH --no-restore -o /app
 
 # ---------------------------------------------------------------------------------------------
 # Stage 2: "runtime". The ASP.NET runtime only (~200 MB): it can run the app but not build it.

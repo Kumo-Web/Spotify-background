@@ -19,7 +19,7 @@ appsettings.*
 # ...but the committed template must stay tracked, or a fresh clone has no idea
 # what configuration the app needs.
 !appsettings.Example.json
-
+!src/API/appsettings.json
 
 # Build results
 [Dd]ebug/

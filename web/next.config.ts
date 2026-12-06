@@ -26,6 +26,7 @@ const securityHeaders = [
 const nextConfig: NextConfig = {
   // Do not announce the framework in an "X-Powered-By" header. It helps nobody but scanners.
   poweredByHeader: false,
+  output: "standalone",
 
   // Serve the API from the frontend's own origin. The session cookie is set by whichever host
   // answers /api/auth/callback, and it is SameSite=Lax, so if the browser talked to the API on a
